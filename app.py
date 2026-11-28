@@ -8,11 +8,11 @@ from the very same run.
 
 from __future__ import annotations
 
-import io
 import json
 import os
 import re
 import secrets
+import shutil
 import tempfile
 import threading
 import time
@@ -31,6 +31,7 @@ BATCH_TTL_SECONDS = 6 * 60 * 60
 MAX_DISPLAY_ROWS = 300
 MAX_UPLOAD_BYTES = 32 * 1024 * 1024
 TOKEN_PATTERN = r"^[A-Za-z0-9_-]{16,64}$"
+TABLE_NAMES = {"roads": "新路段表.csv", "diseases": "病害新段对照表.csv"}
 # A fixed default so every gunicorn worker shares one batch directory; point
 # BATCH_DIR at a volume in production to survive container restarts.
 DEFAULT_BATCH_DIR = Path(tempfile.gettempdir()) / "road-split-batches"
@@ -39,10 +40,12 @@ DEFAULT_BATCH_DIR = Path(tempfile.gettempdir()) / "road-split-batches"
 @dataclass
 class StoredBatch:
     created: float
-    roads_csv: bytes
-    diseases_csv: bytes
+    directory: Path
     road_count: int
     piece_count: int
+
+    def table_path(self, kind: str) -> Path:
+        return self.directory / f"{kind}.csv"
 
 
 class BatchStore:
@@ -51,6 +54,10 @@ class BatchStore:
     Disk-backed rather than in-process so that gunicorn's multiple workers can
     all serve downloads for a batch created by any one of them.  Tokens are
     unguessable; entries expire after ``BATCH_TTL_SECONDS``.
+
+    Downloads are served straight from the stored file, so a request only ever
+    opens the table it asks for.  Reading the other table (possibly much
+    larger) into memory is neither necessary nor safe on a memory-tight worker.
     """
 
     def __init__(self, root: Path | None = None) -> None:
@@ -77,57 +84,66 @@ class BatchStore:
         except BaseException:
             self._remove(staging)
             raise
-        self._purge()
+        # Cleanup is opportunistic.  Another worker may be purging the same
+        # directories, and a finished batch must keep a usable token even if
+        # that concurrent cleanup wins the race.
+        try:
+            self._purge()
+        except OSError:
+            pass
         return token
 
     def get(self, token: str) -> StoredBatch | None:
         if not re.fullmatch(TOKEN_PATTERN, token):
             return None
         directory = self._root / token
-        meta_path = directory / "meta.json"
         try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            roads_csv = (directory / "roads.csv").read_bytes()
-            diseases_csv = (directory / "diseases.csv").read_bytes()
-        except (OSError, ValueError):
+            meta = json.loads((directory / "meta.json").read_text(encoding="utf-8"))
+            created = float(meta["created"])
+            road_count = int(meta["road_count"])
+            piece_count = int(meta["piece_count"])
+        except (OSError, ValueError, KeyError, TypeError):
             return None
-        if time.time() - meta["created"] > BATCH_TTL_SECONDS:
+        if time.time() - created > BATCH_TTL_SECONDS:
             self._remove(directory)
             return None
         return StoredBatch(
-            created=meta["created"],
-            roads_csv=roads_csv,
-            diseases_csv=diseases_csv,
-            road_count=meta["road_count"],
-            piece_count=meta["piece_count"],
+            created=created,
+            directory=directory,
+            road_count=road_count,
+            piece_count=piece_count,
         )
 
     def _purge(self) -> None:
+        cutoff = time.time() - BATCH_TTL_SECONDS
+        try:
+            entries = list(self._root.iterdir())
+        except OSError:
+            return
         with self._lock:
-            cutoff = time.time() - BATCH_TTL_SECONDS
-            for directory in self._root.iterdir():
+            for directory in entries:
                 if not directory.is_dir() or directory.name.startswith(".tmp-"):
                     continue
                 meta_path = directory / "meta.json"
                 try:
-                    created = json.loads(meta_path.read_text(encoding="utf-8"))["created"]
-                except (OSError, ValueError, KeyError):
+                    created = float(
+                        json.loads(meta_path.read_text(encoding="utf-8"))["created"]
+                    )
+                except (OSError, ValueError, KeyError, TypeError):
                     continue
                 if created < cutoff:
                     self._remove(directory)
 
     @staticmethod
     def _remove(directory: Path) -> None:
-        """Best-effort removal; another worker may be purging the same entry."""
-        for child in directory.iterdir():
-            try:
-                child.unlink(missing_ok=True)
-            except OSError:
-                return
-        try:
-            directory.rmdir()
-        except OSError:
-            pass
+        """Remove an entry without waiting for, or tripping over, readers.
+
+        A download that already opened its file keeps its descriptor; on POSIX
+        unlinking the directory contents does not interrupt it.  Several
+        workers may purge the same expired entry at once, so a removal that
+        loses that race must be a no-op rather than an error.
+        """
+        shutil.rmtree(directory, ignore_errors=True)
 
 
 def create_app() -> Flask:
@@ -197,11 +213,19 @@ def create_app() -> Flask:
         batch = store.get(token)
         if batch is None:
             abort(410, description="该批结果不存在或已过期，请重新处理上传文件")
-        if kind == "roads":
-            return _csv_download(batch.roads_csv, "roads.csv", "新路段表.csv")
-        if kind == "diseases":
-            return _csv_download(batch.diseases_csv, "diseases.csv", "病害新段对照表.csv")
-        abort(404)
+        if kind not in ("roads", "diseases"):
+            abort(404)
+        path = batch.table_path(kind)
+        # Only the requested table is opened.  send_file streams it from disk in
+        # fixed-size chunks, so serving a large table costs the same memory as a
+        # tiny one.  The file is opened before the response starts; from then on
+        # a concurrent purge may unlink it without cutting the transfer short.
+        try:
+            return _csv_download(path, f"{kind}.csv", TABLE_NAMES[kind])
+        except OSError:
+            # The entry survived get() but its table is missing (for example a
+            # peer removed it between the two calls).
+            abort(410, description="该批结果不存在或已过期，请重新处理上传文件")
 
     @app.get("/samples/<name>")
     def sample_file(name: str):
@@ -230,10 +254,10 @@ def create_app() -> Flask:
     return app
 
 
-def _csv_download(data: bytes, ascii_name: str, chinese_name: str):
-    """Serve CSV with an ASCII filename fallback plus the RFC 5987 UTF-8 name."""
+def _csv_download(path: Path, ascii_name: str, chinese_name: str):
+    """Stream a stored CSV with an ASCII fallback plus the RFC 5987 UTF-8 name."""
     response = send_file(
-        io.BytesIO(data),
+        path,
         mimetype="text/csv; charset=utf-8",
         as_attachment=True,
         download_name=ascii_name,

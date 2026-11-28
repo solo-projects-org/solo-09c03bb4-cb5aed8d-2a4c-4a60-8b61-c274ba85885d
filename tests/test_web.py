@@ -136,3 +136,219 @@ def test_gbk_encoded_upload_is_decoded(client):
     )
     assert response.status_code == 200
     assert "本批处理完成" in response.get_data(as_text=True)
+
+
+# --------------------------------------------------------------------------
+# Batch storage: memory-bounded downloads and concurrent cleanup
+
+
+def _token_for(client, kind="roads"):
+    response = client.post("/demo")
+    token = re.search(
+        rf'href="/download/([^/]+)/{kind}"', response.get_data(as_text=True)
+    ).group(1)
+    return token
+
+
+def test_download_reads_only_the_requested_table(client, tmp_path):
+    """A memory-tight worker must not load the other table just to serve one."""
+    token = _token_for(client)
+    # Remove the table we are *not* asking for.  The requested download must
+    # still succeed, which is only possible if get() no longer reads both files.
+    (tmp_path / "batches" / token / "roads.csv").unlink()
+    response = client.get(f"/download/{token}/diseases")
+    assert response.status_code == 200
+    assert response.data.startswith("﻿".encode())
+    # And the now-missing table is reported as gone rather than crashing.
+    assert client.get(f"/download/{token}/roads").status_code == 410
+
+
+def _wsgi_get(app, path):
+    from werkzeug.test import EnvironBuilder
+
+    environ = EnvironBuilder(path=path, method="GET").get_environ()
+    status = {}
+
+    def start_response(status_line, headers, exc_info=None):
+        status["line"] = status_line
+        status["headers"] = dict(headers)
+
+    iterator = app.wsgi_app(environ, start_response)
+    return iterator, status
+
+
+def test_download_streams_instead_of_reading_whole_file(client):
+    """The body is a seekable file wrapper, not a bytes blob."""
+    from werkzeug.wsgi import FileWrapper
+
+    app = client.application
+    token = _token_for(client)
+    iterator, status = _wsgi_get(app, f"/download/{token}/roads")
+    try:
+        assert status["line"].startswith("200")
+        assert isinstance(iterator, FileWrapper)
+        assert iterator.seekable()
+        # Iterating yields fixed-size chunks rather than one giant read.
+        chunk = next(iterator)
+        assert 0 < len(chunk) <= 8192
+    finally:
+        iterator.close()
+
+
+def test_download_in_flight_survives_purge(client, tmp_path):
+    """Once headers are out, deleting the batch must not truncate the transfer."""
+    from pathlib import Path
+
+    app = client.application
+    token = _token_for(client)
+    directory = tmp_path / "batches" / token
+    on_disk = (directory / "roads.csv").read_bytes()
+
+    iterator, status = _wsgi_get(app, f"/download/{token}/roads")
+    try:
+        assert status["line"].startswith("200")
+        first = next(iterator)
+
+        # A purge removes the whole batch while the download is still open.
+        import shutil
+
+        shutil.rmtree(directory)
+        assert not directory.exists()
+
+        body = first + b"".join(iterator)
+        assert body == on_disk
+    finally:
+        iterator.close()
+
+
+def test_purge_is_safe_when_a_peer_already_removed_the_entry(client, tmp_path):
+    from app import BatchStore
+
+    store = BatchStore(tmp_path / "batches")
+    token = _token_for(client)
+    directory = tmp_path / "batches" / token
+    assert directory.is_dir()
+
+    # First worker purges; a second worker racing on the same entry must not
+    # raise or damage the newly written batch's token.
+    store._remove(directory)
+    store._remove(directory)  # no FileNotFoundError
+    assert not directory.exists()
+
+
+def test_put_succeeds_when_a_peer_wins_the_purge_race(tmp_path, monkeypatch):
+    """The page must still get a token even if cleanup loses a race.
+
+    With two workers, one can be inside ``_purge`` looking at an expired
+    directory while the other removes it.  The loser must not turn a finished
+    batch into an HTTP error.
+    """
+    import json
+    import shutil
+    import time
+
+    from app import BATCH_TTL_SECONDS, BatchStore
+
+    root = tmp_path / "batches"
+    store = BatchStore(root)
+    expired = store.put(_result())
+    meta_path = root / expired / "meta.json"
+    meta = json.loads(meta_path.read_text())
+    meta["created"] = time.time() - BATCH_TTL_SECONDS - 1
+    meta_path.write_text(json.dumps(meta))
+
+    original_remove = BatchStore._remove
+
+    def remove_losing_race(directory):
+        # A peer deleted the same expired entry a moment before us.
+        if directory.name == expired:
+            shutil.rmtree(directory, ignore_errors=True)
+        original_remove(directory)
+
+    monkeypatch.setattr(BatchStore, "_remove", staticmethod(remove_losing_race))
+
+    token = store.put(_result())  # old code raised FileNotFoundError here
+    assert token != expired
+    assert (root / token / "roads.csv").is_file()
+    assert (root / token / "diseases.csv").is_file()
+
+
+def test_concurrent_purge_keeps_fresh_batches_downloadable(client, tmp_path):
+    """Two workers cleaning the same expired batch must not hurt a new one."""
+    import json
+    import threading
+    import time
+
+    from app import BATCH_TTL_SECONDS, BatchStore
+
+    root = tmp_path / "batches"
+    store_a = BatchStore(root)
+    store_b = BatchStore(root)
+    fresh_token = store_a.put(_result())
+    expired_tokens = []
+    for _ in range(6):
+        expired = store_b.put(_result())
+        meta_path = root / expired / "meta.json"
+        meta = json.loads(meta_path.read_text())
+        meta["created"] = time.time() - BATCH_TTL_SECONDS - 1
+        meta_path.write_text(json.dumps(meta))
+        expired_tokens.append(expired)
+
+    errors = []
+    barrier = threading.Barrier(2)
+
+    def purge(store):
+        try:
+            barrier.wait()
+            for _ in range(20):
+                store._purge()
+        except BaseException as exc:  # pragma: no cover - failure path
+            errors.append(exc)
+
+    threads = [threading.Thread(target=purge, args=(store,)) for store in (store_a, store_b)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    for token in expired_tokens:
+        assert not (root / token).exists()
+    # The fresh batch finished before the concurrent sweeps; both workers still
+    # hand its token to a downloader, and both tables are intact.
+    for store in (store_a, store_b):
+        batch = store.get(fresh_token)
+        assert batch is not None
+        assert batch.directory == root / fresh_token
+        for kind in ("roads", "diseases"):
+            assert (batch.directory / f"{kind}.csv").stat().st_size > 0
+
+
+def _result():
+    from road_split.pipeline import run_batch
+
+    result = run_batch(ROADS.encode("utf-8"), DISEASES.encode("utf-8"))
+    assert result.ok
+    return result
+
+
+def test_expired_batch_returns_410(client, tmp_path):
+    from app import BATCH_TTL_SECONDS
+    import json
+    import time
+
+    token = _token_for(client)
+    meta_path = tmp_path / "batches" / token / "meta.json"
+    meta = json.loads(meta_path.read_text())
+    meta["created"] = time.time() - BATCH_TTL_SECONDS - 1
+    meta_path.write_text(json.dumps(meta))
+
+    assert client.get(f"/download/{token}/roads").status_code == 410
+    assert not (tmp_path / "batches" / token).exists()
+
+
+def test_missing_table_returns_410(client, tmp_path):
+    """A table removed between lookup and open is an expiry, not a 500."""
+    token = _token_for(client)
+    (tmp_path / "batches" / token / "roads.csv").unlink()
+    assert client.get(f"/download/{token}/roads").status_code == 410
